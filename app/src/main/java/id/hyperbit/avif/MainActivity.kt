@@ -374,7 +374,7 @@ class MainActivity : AppCompatActivity() {
         avifOptionsContainer.addView(subRow, matchWrap(bottom = 10))
 
         // Perceptual Tune
-        avifOptionsContainer.addView(makeSubLabel("Perceptual Tuning (libaom 3.12+)"))
+        avifOptionsContainer.addView(makeSubLabel("Perceptual Tuning (libaom 3.13+)"))
         val tuneRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf(0 to "Auto", 1 to "IQ", 2 to "SSIM", 3 to "PSNR").forEach { (code, label) ->
             val btn = makeToggleChip(label, code == selectedTune) {
@@ -1130,11 +1130,6 @@ class MainActivity : AppCompatActivity() {
         return w to h
     }
 
-    private fun extractIccProfileIfAny(bmp: Bitmap): ByteArray? {
-        return try {
-            val cs = bmp.colorSpace
-            if (cs != null && cs.name.contains("Display P3", ignoreCase = true)) null else null
-        } catch (_: Exception) {
     private fun extractIccProfileIfAny(@Suppress("UNUSED_PARAMETER") bmp: Bitmap): ByteArray? {
         return null
     }
