@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="hyperbit_cache" path="." />
+    <files-path name="hyperbit_files" path="." />
+    <external-cache-path name="hyperbit_ext_cache" path="." />
+</paths>
