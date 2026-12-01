@@ -218,7 +218,7 @@ Java_id_hyperbit_avif_NativeAvifBridge_encodeBitmapToAvif(
     }
 
     avifRWData avifOutput = AVIF_DATA_EMPTY;
-    avifResult encRes = avifEncoderWrite(image, encoder, &avifOutput);
+    avifResult encRes = avifEncoderWrite(encoder, image, &avifOutput);
     avifEncoderDestroy(encoder);
     avifImageDestroy(image);
 
