@@ -7,13 +7,14 @@ include(FetchContent)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CONFIG_PIC 1 CACHE STRING "" FORCE)
 
-# Android API 28+ guarantees ARM64 NEON; disabling runtime CPU detect avoids cpu-features.h NDK path issues
-set(CONFIG_RUNTIME_CPU_DETECT 0 CACHE STRING "" FORCE)
-
-# Explicit Android ABI -> libaom CPU mapping (zero dependency on host NASM/YASM versions)
+# Explicit Android ABI -> libaom CPU mapping
+# Keep runtime CPU detection enabled (uses getauxval on Android) and disable SVE/SVE2
+# so devices without SVE hardware never hit SIGILL during AV1 encoding.
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     set(AOM_TARGET_CPU "arm64" CACHE STRING "" FORCE)
     set(ENABLE_NASM OFF CACHE BOOL "" FORCE)
+    set(ENABLE_SVE OFF CACHE BOOL "" FORCE)
+    set(ENABLE_SVE2 OFF CACHE BOOL "" FORCE)
 elseif(ANDROID_ABI STREQUAL "x86_64")
     set(AOM_TARGET_CPU "generic" CACHE STRING "" FORCE)
     set(ENABLE_NASM OFF CACHE BOOL "" FORCE)
