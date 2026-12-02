@@ -2,6 +2,7 @@
 #include <android/bitmap.h>
 #include <android/log.h>
 #include <avif/avif.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,40 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
+
+struct AvifEncodeTask {
+    avifEncoder* encoder = nullptr;
+    const avifImage* image = nullptr;
+    avifRWData* output = nullptr;
+    avifResult result = AVIF_RESULT_UNKNOWN_ERROR;
+};
+
+void* runAvifEncodeThread(void* arg) {
+    auto* task = static_cast<AvifEncodeTask*>(arg);
+    if (task && task->encoder && task->image && task->output) {
+        task->result = avifEncoderWrite(task->encoder, task->image, task->output);
+    }
+    return nullptr;
+}
+
+// Run libaom encode on a dedicated pthread with an 8 MB stack to prevent
+// Android secondary-thread 1 MB stack overflow on high-resolution images.
+avifResult encodeWithLargeStack(avifEncoder* encoder, const avifImage* image, avifRWData* output) {
+    AvifEncodeTask task{encoder, image, output, AVIF_RESULT_UNKNOWN_ERROR};
+    pthread_t thread;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        return avifEncoderWrite(encoder, image, output);
+    }
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    int rc = pthread_create(&thread, &attr, runAvifEncodeThread, &task);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        return avifEncoderWrite(encoder, image, output);
+    }
+    pthread_join(thread, nullptr);
+    return task.result;
+}
 
 inline uint8_t clampByte(float v) {
     if (v <= 0.0f) return 0;
@@ -122,6 +157,9 @@ Java_id_hyperbit_avif_NativeAvifBridge_encodeBitmapToAvif(
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
         return env->NewStringUTF("ERROR: Gagal membaca info Android Bitmap");
     }
+    if (info.width == 0 || info.height == 0) {
+        return env->NewStringUTF("ERROR: Dimensi bitmap tidak valid");
+    }
     if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
         return env->NewStringUTF("ERROR: Bitmap harus berformat ARGB_8888");
     }
@@ -218,7 +256,7 @@ Java_id_hyperbit_avif_NativeAvifBridge_encodeBitmapToAvif(
     }
 
     avifRWData avifOutput = AVIF_DATA_EMPTY;
-    avifResult encRes = avifEncoderWrite(encoder, image, &avifOutput);
+    avifResult encRes = encodeWithLargeStack(encoder, image, &avifOutput);
     avifEncoderDestroy(encoder);
     avifImageDestroy(image);
 
