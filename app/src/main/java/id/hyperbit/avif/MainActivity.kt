@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var queueHeaderText: TextView
     private lateinit var totalProgressBar: ProgressBar
     private lateinit var totalProgressText: TextView
+    private lateinit var logScrollView: ScrollView
     private lateinit var logTextView: TextView
     private lateinit var avifOptionsContainer: LinearLayout
     private lateinit var cpuPercentText: TextView
@@ -120,7 +121,7 @@ class MainActivity : AppCompatActivity() {
     private val threadButtons = mutableMapOf<String, Button>()
     private val presetButtons = mutableMapOf<Int, Button>()
 
-    private val logBuffer = StringBuilder()
+    private val logLines = mutableListOf<String>()
 
     // Activity Result Launchers
     private val pickFilesLauncher = registerForActivityResult(
@@ -305,28 +306,19 @@ class MainActivity : AppCompatActivity() {
         }
         rootScroll.addView(root)
 
-        // 1. Header Card
+        // 1. Header Card (clean title without subtitle)
         val header = makeCard().apply {
             val topRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val titleCol = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            titleCol.addView(TextView(this@MainActivity).apply {
+            topRow.addView(TextView(this@MainActivity).apply {
                 text = "Hyperbit AVIF Studio"
                 setTextColor(textPrimary)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 typeface = Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
-            titleCol.addView(TextView(this@MainActivity).apply {
-                text = "Native libavif 1.4.1 + libaom 3.13.2 • Port 1:1 Android"
-                setTextColor(accentGreen)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            })
-            topRow.addView(titleCol)
 
             val badge = TextView(this@MainActivity).apply {
                 text = "AV1 JNI"
@@ -341,69 +333,7 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(header)
 
-        // 2. Live CPU Graph & RAM Usage Monitor Card
-        val monitorCard = makeCard()
-        val cpuTopRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        cpuTopRow.addView(TextView(this).apply {
-            text = "GRAFIK CPU & PENGGUNAAN RAM"
-            setTextColor(accentGreen)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.08f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        cpuPercentText = TextView(this).apply {
-            text = "0%"
-            setTextColor(accentGreen)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        cpuTopRow.addView(cpuPercentText)
-        monitorCard.addView(cpuTopRow)
-
-        cpuDetailText = TextView(this).apply {
-            text = "${Runtime.getRuntime().availableProcessors()} Core • Worker Aktif: 0"
-            setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(0, dp(2), 0, dp(6))
-        }
-        monitorCard.addView(cpuDetailText)
-
-        cpuGraphView = CpuGraphView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(74)
-            ).apply { bottomMargin = dp(10) }
-        }
-        monitorCard.addView(cpuGraphView)
-
-        ramAppText = TextView(this).apply {
-            text = "RAM Aplikasi (Native C++ & Bitmap): Memuat..."
-            setTextColor(textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        monitorCard.addView(ramAppText)
-
-        ramSystemText = TextView(this).apply {
-            text = "RAM Sistem: Memuat..."
-            setTextColor(textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setPadding(0, dp(2), 0, dp(4))
-        }
-        monitorCard.addView(ramSystemText)
-
-        ramProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-        }
-        monitorCard.addView(ramProgressBar)
-        root.addView(monitorCard)
-
-        // 3. Import & Output Action Bar
+        // 2. Import & Output Action Bar
         val importCard = makeCard()
         importCard.addView(makeSectionTitle("INPUT & FOLDER OUTPUT"))
 
@@ -442,7 +372,7 @@ class MainActivity : AppCompatActivity() {
         importCard.addView(outRow)
         root.addView(importCard)
 
-        // 4. Format, Quality & AV1 Tuning Card
+        // 3. Format, Quality & AV1 Tuning Card
         val encodeCard = makeCard()
         encodeCard.addView(makeSectionTitle("FORMAT OUTPUT & ENGINE KOMPRESI"))
 
@@ -540,7 +470,7 @@ class MainActivity : AppCompatActivity() {
         encodeCard.addView(preserveAlphaCheck)
         root.addView(encodeCard)
 
-        // 5. Resize, Aspect Ratio Crop & Unsharp Mask Card
+        // 4. Resize, Aspect Ratio Crop & Unsharp Mask Card
         val geoCard = makeCard()
         geoCard.addView(makeSectionTitle("DIMENSI, CROP RASIO & PENAJAMAN"))
 
@@ -667,7 +597,7 @@ class MainActivity : AppCompatActivity() {
         geoCard.addView(thrRow)
         root.addView(geoCard)
 
-        // 6. Batch Control, Filter & Archive Card
+        // 5. Batch Control, Filter & Archive Card
         val batchCard = makeCard()
         batchCard.addView(makeSectionTitle("KONTROL ANTREAN & EKSPOR ARSIP"))
 
@@ -740,7 +670,7 @@ class MainActivity : AppCompatActivity() {
         batchCard.addView(totalProgressBar, matchWrap(top = 4))
         root.addView(batchCard)
 
-        // 7. Queue List Card
+        // 6. Queue List Card
         val queueCard = makeCard()
         queueHeaderText = makeSectionTitle("ANTREAN FILE (0)")
         queueCard.addView(queueHeaderText)
@@ -750,19 +680,123 @@ class MainActivity : AppCompatActivity() {
         queueCard.addView(queueContainer)
         root.addView(queueCard)
 
-        // 8. Diagnostic Console Card
+        // 7. Live CPU Graph & RAM Usage Monitor Card (placed right above Log)
+        val monitorCard = makeCard()
+        val cpuTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        cpuTopRow.addView(TextView(this).apply {
+            text = "GRAFIK CPU & PENGGUNAAN RAM"
+            setTextColor(accentGreen)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.08f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        cpuPercentText = TextView(this).apply {
+            text = "0%"
+            setTextColor(accentGreen)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        cpuTopRow.addView(cpuPercentText)
+        monitorCard.addView(cpuTopRow)
+
+        cpuDetailText = TextView(this).apply {
+            text = "${Runtime.getRuntime().availableProcessors()} Core • Worker Aktif: 0"
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        monitorCard.addView(cpuDetailText)
+
+        cpuGraphView = CpuGraphView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(74)
+            ).apply { bottomMargin = dp(10) }
+        }
+        monitorCard.addView(cpuGraphView)
+
+        ramAppText = TextView(this).apply {
+            text = "RAM Aplikasi (Native C++ & Bitmap): Memuat..."
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        monitorCard.addView(ramAppText)
+
+        ramSystemText = TextView(this).apply {
+            text = "RAM Sistem: Memuat..."
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        monitorCard.addView(ramSystemText)
+
+        ramProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+        }
+        monitorCard.addView(ramProgressBar)
+        root.addView(monitorCard)
+
+        // 8. Diagnostic Console Card (full scrollable nested ScrollView + auto-scroll)
         val logCard = makeCard()
-        logCard.addView(makeSectionTitle("KONSOL DIAGNOSTIK ENGINE"))
+        val logHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        logHeaderRow.addView(TextView(this).apply {
+            text = "KONSOL DIAGNOSTIK ENGINE"
+            setTextColor(accentGreen)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.08f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        logHeaderRow.addView(makeSmallButton("Hapus Log") {
+            logLines.clear()
+            logTextView.text = ""
+        })
+        logCard.addView(logHeaderRow)
+
         logTextView = TextView(this).apply {
             setTextColor(Color.parseColor("#86EFAC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
-            setBackgroundColor(Color.parseColor("#08080B"))
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            minLines = 5
-            maxLines = 10
+            setTextIsSelectable(true)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
-        logCard.addView(logTextView)
+
+        logScrollView = ScrollView(this).apply {
+            background = roundRect(Color.parseColor("#08080B"), 10, borderCol)
+            isVerticalScrollBarEnabled = true
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(190)
+            )
+            addView(logTextView)
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                false
+            }
+        }
+        logCard.addView(logScrollView)
         root.addView(logCard)
 
         onTargetFormatChanged()
@@ -1526,7 +1560,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // SPLIT-SLIDER BEFORE/AFTER COMPARE MODAL (1:1 PARITY)
+    // SPLIT-SLIDER BEFORE/AFTER COMPARE MODAL WITH PINCH ZOOM & PAN (1x - 8x)
     // =========================================================================
 
     private fun openCompareModal(item: QueueItem) {
@@ -1535,7 +1569,7 @@ class MainActivity : AppCompatActivity() {
 
         toast("Memuat perbandingan visual...")
         scope.launch(Dispatchers.IO) {
-            val before = decodeUriToBitmap(item.sourceUri, item.origExt.lowercase(Locale.US), 1400)
+            val before = decodeUriToBitmap(item.sourceUri, item.origExt.lowercase(Locale.US), 2400)
             val outExt = outFile.extension.lowercase(Locale.US)
             val after = if (outExt == "avif" && NativeAvifBridge.isAvailable) {
                 NativeAvifBridge.decodeAvifToBitmap(outFile.absolutePath)
@@ -1562,19 +1596,54 @@ class MainActivity : AppCompatActivity() {
                 } else 0
 
                 container.addView(TextView(this@MainActivity).apply {
-                    text = "Geser Garis Hijau: Kiri = Asli (${formatBytes(item.origSize)}) | Kanan = Hasil (${formatBytes(item.resultSize)}, ${if (savedPct >= 0) "-$savedPct%" else "+${-savedPct}%"})"
+                    text = "Kiri: Asli (${formatBytes(item.origSize)}) | Kanan: Hasil (${formatBytes(item.resultSize)}, ${if (savedPct >= 0) "-$savedPct%" else "+${-savedPct}%"})"
                     setTextColor(textPrimary)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(0, 0, 0, dp(8))
+                    typeface = Typeface.DEFAULT_BOLD
+                })
+
+                container.addView(TextView(this@MainActivity).apply {
+                    text = "Cubit 2 jari untuk Zoom • Geser gambar saat Zoom • Geser garis hijau untuk bandingkan"
+                    setTextColor(textSecondary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setPadding(0, dp(2), 0, dp(8))
                 })
 
                 val compareView = SplitCompareView(this@MainActivity, before, after).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        dp(380)
+                        dp(390)
                     )
                 }
                 container.addView(compareView)
+
+                // Quick Zoom Bar (1x, 2x, 4x, 6x, 8x)
+                val zoomButtons = mutableMapOf<Int, Button>()
+                val zoomRow = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(10), 0, 0)
+                }
+                zoomRow.addView(TextView(this@MainActivity).apply {
+                    text = "Zoom:"
+                    setTextColor(textSecondary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setPadding(0, 0, dp(6), 0)
+                })
+                listOf(1, 2, 4, 6, 8).forEach { z ->
+                    val btn = makeToggleChip("${z}x", z == 1) {
+                        compareView.setZoom(z.toFloat())
+                    }
+                    zoomButtons[z] = btn
+                    zoomRow.addView(btn, LinearLayout.LayoutParams(0, dp(32), 1f).apply { rightMargin = dp(4) })
+                }
+                compareView.onZoomChanged = { currentZoom ->
+                    val nearest = listOf(1, 2, 4, 6, 8).minByOrNull { abs(it - currentZoom) } ?: 1
+                    zoomButtons.forEach { (k, b) ->
+                        styleChip(b, k == nearest && abs(currentZoom - k) < 0.45f)
+                    }
+                }
+                container.addView(zoomRow)
 
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("Perbandingan Visual 1:1")
@@ -1595,6 +1664,16 @@ class MainActivity : AppCompatActivity() {
         private val afterBmp: Bitmap
     ) : View(context) {
         private var splitRatio = 0.5f
+        private var zoomScale = 1.0f
+        private var panX = 0f
+        private var panY = 0f
+        private var dragMode = 0 // 0=none, 1=split, 2=pan
+        private var lastTouchX = 0f
+        private var lastTouchY = 0f
+
+        var onZoomChanged: ((Float) -> Unit)? = null
+
+        private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#10B981")
             strokeWidth = 6f
@@ -1603,23 +1682,118 @@ class MainActivity : AppCompatActivity() {
             color = Color.parseColor("#10B981")
             style = Paint.Style.FILL
         }
+        private val handleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0A0A0C")
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+        }
         private val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 10, 10, 12)
+            color = Color.argb(190, 10, 10, 12)
         }
         private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 30f
+            textSize = 28f
             typeface = Typeface.DEFAULT_BOLD
+        }
+        private val zoomTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#34D399")
+            textSize = 28f
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+
+        private val scaleDetector = ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val prevScale = zoomScale
+                    zoomScale = (zoomScale * detector.scaleFactor).coerceIn(1f, 8f)
+                    if (zoomScale <= 1.01f) {
+                        zoomScale = 1f
+                        panX = 0f
+                        panY = 0f
+                    } else if (prevScale > 0f) {
+                        val ratio = zoomScale / prevScale
+                        val cx = width / 2f
+                        val cy = height / 2f
+                        panX = (panX - (detector.focusX - cx)) * ratio + (detector.focusX - cx)
+                        panY = (panY - (detector.focusY - cy)) * ratio + (detector.focusY - cy)
+                        clampPan()
+                    }
+                    onZoomChanged?.invoke(zoomScale)
+                    invalidate()
+                    return true
+                }
+            }
+        )
+
+        fun setZoom(targetZoom: Float) {
+            zoomScale = targetZoom.coerceIn(1f, 8f)
+            if (zoomScale <= 1.01f) {
+                zoomScale = 1f
+                panX = 0f
+                panY = 0f
+            } else {
+                clampPan()
+            }
+            onZoomChanged?.invoke(zoomScale)
+            invalidate()
+        }
+
+        private fun clampPan() {
+            val maxPanX = ((width * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
+            val maxPanY = ((height * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
+            panX = panX.coerceIn(-maxPanX, maxPanX)
+            panY = panY.coerceIn(-maxPanY, maxPanY)
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (event.action == MotionEvent.ACTION_DOWN || event.action == MotionEvent.ACTION_MOVE) {
-                splitRatio = (event.x / width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                invalidate()
-                parent?.requestDisallowInterceptTouchEvent(true)
-                return true
+            scaleDetector.onTouchEvent(event)
+            parent?.requestDisallowInterceptTouchEvent(true)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouchX = event.x
+                    lastTouchY = event.y
+                    val splitX = width * splitRatio
+                    val hitRadius = 32f * resources.displayMetrics.density
+                    dragMode = if (zoomScale <= 1.01f || abs(event.x - splitX) <= hitRadius) {
+                        1 // drag split line
+                    } else {
+                        2 // pan zoomed image
+                    }
+                    if (dragMode == 1) {
+                        splitRatio = (event.x / width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                        invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    dragMode = 0
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!scaleDetector.isInProgress && event.pointerCount == 1) {
+                        if (dragMode == 1) {
+                            splitRatio = (event.x / width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                            invalidate()
+                        } else if (dragMode == 2 && zoomScale > 1.01f) {
+                            panX += (event.x - lastTouchX)
+                            panY += (event.y - lastTouchY)
+                            clampPan()
+                            invalidate()
+                        }
+                        lastTouchX = event.x
+                        lastTouchY = event.y
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragMode = 0
+                    return true
+                }
             }
-            return super.onTouchEvent(event)
+            return true
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1634,25 +1808,43 @@ class MainActivity : AppCompatActivity() {
             val top = (height - dh) / 2f
             val dstRect = RectF(left, top, left + dw, top + dh)
 
-            // Right side: After (Converted)
-            canvas.drawBitmap(afterBmp, null, dstRect, null)
-
-            // Left side: Before (Original) clipped to splitX
             val splitX = width * splitRatio
+            bmpPaint.isFilterBitmap = zoomScale < 3.0f
+
+            // Right side: After (Converted), zoomed & panned
+            canvas.save()
+            canvas.clipRect(splitX, 0f, width.toFloat(), height.toFloat())
+            canvas.translate(width / 2f + panX, height / 2f + panY)
+            canvas.scale(zoomScale, zoomScale)
+            canvas.translate(-width / 2f, -height / 2f)
+            canvas.drawBitmap(afterBmp, null, dstRect, bmpPaint)
+            canvas.restore()
+
+            // Left side: Before (Original), zoomed & panned identically
             canvas.save()
             canvas.clipRect(0f, 0f, splitX, height.toFloat())
-            canvas.drawBitmap(beforeBmp, null, dstRect, null)
+            canvas.translate(width / 2f + panX, height / 2f + panY)
+            canvas.scale(zoomScale, zoomScale)
+            canvas.translate(-width / 2f, -height / 2f)
+            canvas.drawBitmap(beforeBmp, null, dstRect, bmpPaint)
             canvas.restore()
 
             // Divider line & circle knob
             canvas.drawLine(splitX, 0f, splitX, height.toFloat(), linePaint)
             canvas.drawCircle(splitX, height / 2f, 22f, handlePaint)
+            canvas.drawCircle(splitX, height / 2f, 22f, handleStroke)
 
-            // Labels
-            canvas.drawRoundRect(16f, 16f, 150f, 64f, 12f, 12f, badgeBg)
-            canvas.drawText("ASLI", 46f, 50f, badgeText)
-            canvas.drawRoundRect(width - 166f, 16f, width - 16f, 64f, 12f, 12f, badgeBg)
-            canvas.drawText("HASIL", width - 134f, 50f, badgeText)
+            // Labels (ASLI / Zoom / HASIL)
+            canvas.drawRoundRect(14f, 14f, 140f, 60f, 12f, 12f, badgeBg)
+            canvas.drawText("ASLI", 42f, 47f, badgeText)
+
+            canvas.drawRoundRect(width - 154f, 14f, width - 14f, 60f, 12f, 12f, badgeBg)
+            canvas.drawText("HASIL", width - 126f, 47f, badgeText)
+
+            val zoomLabel = String.format(Locale.US, "%.1fx", zoomScale)
+            val zHalf = 54f
+            canvas.drawRoundRect(width / 2f - zHalf, 14f, width / 2f + zHalf, 60f, 12f, 12f, badgeBg)
+            canvas.drawText(zoomLabel, width / 2f, 47f, zoomTextPaint)
         }
     }
 
@@ -1858,14 +2050,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun appendLog(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        logBuffer.append("[$ts] $msg\n")
-        val lines = logBuffer.toString().lines()
-        if (lines.size > 200) {
-            logBuffer.clear()
-            logBuffer.append(lines.takeLast(150).joinToString("\n"))
+        logLines.add("[$ts] $msg")
+        if (logLines.size > 1000) {
+            logLines.subList(0, logLines.size - 1000).clear()
         }
         if (::logTextView.isInitialized) {
-            logTextView.text = logBuffer.toString().trimEnd()
+            logTextView.text = logLines.joinToString("\n")
+        }
+        if (::logScrollView.isInitialized) {
+            logScrollView.post {
+                logScrollView.fullScroll(View.FOCUS_DOWN)
+            }
         }
     }
 
