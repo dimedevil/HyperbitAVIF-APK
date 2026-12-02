@@ -36,6 +36,7 @@ object NativeAvifBridge {
         tuneMode: Int,
         maxThreads: Int,
         preserveAlpha: Boolean,
+        colorSpaceMode: Int,
         iccProfile: ByteArray?
     ): String
 
