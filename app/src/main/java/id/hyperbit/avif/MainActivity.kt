@@ -2,6 +2,7 @@ package id.hyperbit.avif
 
 import android.app.ActivityManager
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -55,7 +56,16 @@ data class QueueItem(
     var resultWidth: Int = 0,
     var resultHeight: Int = 0,
     var elapsedSec: Double = 0.0,
+    var outputIsP3: Boolean = false,
+    var outputColorLabel: String = "sRGB",
     var errorMsg: String? = null
+)
+
+data class DecodedSource(
+    val bitmap: Bitmap,
+    val sourceColorSpaceName: String,
+    val targetColorSpace: ColorSpace,
+    val isDisplayP3Target: Boolean
 )
 
 class MainActivity : AppCompatActivity() {
@@ -72,14 +82,19 @@ class MainActivity : AppCompatActivity() {
     private val textSecondary = Color.parseColor("#A1A1AA")
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var telemetryJob: Job? = null
     private val items = mutableListOf<QueueItem>()
     private val activeCount = AtomicInteger(0)
     private var outputTreeUri: Uri? = null
+    private var uiInitialized = false
+
+    // Engine Settings
     private var selectedAspectRatio: String = "original"
     private var selectedSharpness: Int = 0 // 0=Off, 1=Ringan, 2=Sedang, 3=Kuat
     private var selectedSubsampling: Int = 420
     private var selectedTune: Int = 0 // 0=Auto, 1=IQ, 2=SSIM, 3=PSNR
+    private var selectedColorMode: Int = 0 // 0=Auto sRGB (Color-Managed), 1=Preserve Display P3 (AVIF)
     private var selectedThreadMode: String = "balanced" // eco | balanced | turbo
     private var selectedResizePreset: Int = 0 // 0=Asli, 720, 850, 1080, 1440, 2160
 
@@ -118,10 +133,12 @@ class MainActivity : AppCompatActivity() {
     private val sharpButtons = mutableMapOf<Int, Button>()
     private val subButtons = mutableMapOf<Int, Button>()
     private val tuneButtons = mutableMapOf<Int, Button>()
+    private val colorModeButtons = mutableMapOf<Int, Button>()
     private val threadButtons = mutableMapOf<String, Button>()
     private val presetButtons = mutableMapOf<Int, Button>()
 
     private val logLines = mutableListOf<String>()
+    private val logLock = Any()
 
     // Activity Result Launchers
     private val pickFilesLauncher = registerForActivityResult(
@@ -170,7 +187,7 @@ class MainActivity : AppCompatActivity() {
             outputTreeUri = treeUri
             val doc = DocumentFile.fromTreeUri(this, treeUri)
             outputFolderText.text = "Output: ${doc?.name ?: treeUri.lastPathSegment}"
-            appendLog("Folder output kustom dipilih: ${doc?.name ?: treeUri}")
+            appendLog("[Setting] Folder Output -> ${doc?.name ?: treeUri}")
         }
     }
 
@@ -180,6 +197,7 @@ class MainActivity : AppCompatActivity() {
         window.navigationBarColor = bgMain
 
         setContentView(buildUi())
+        uiInitialized = true
 
         val engineVer = if (NativeAvifBridge.isAvailable) {
             try {
@@ -190,8 +208,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             "Native JNI tidak termuat (${NativeAvifBridge.loadError ?: "ABI tidak cocok"})"
         }
-        appendLog("Hyperbit AVIF Studio Android siap — $engineVer")
-        appendLog("CPU Cores terdeteksi: ${Runtime.getRuntime().availableProcessors()} threads")
+        val cores = Runtime.getRuntime().availableProcessors()
+        appendLog("[System] Hyperbit AVIF Studio siap — $engineVer")
+        appendLog("[System] CPU: $cores core | Default: AVIF Q=72, Effort/Speed=6, Sub=4:2:0, Tune=Auto, Color=Auto sRGB, CPU=${cpuProfileLabel(selectedThreadMode)}")
 
         startTelemetryLoop()
         handleIncomingShareIntent(intent)
@@ -224,6 +243,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (incoming.isNotEmpty()) {
+            appendLog("[Import] Menerima ${incoming.size} file dari Share Intent.")
             addUrisToQueue(incoming)
         }
     }
@@ -257,7 +277,6 @@ class MainActivity : AppCompatActivity() {
         lastWallMs = nowWall
         lastProcCpuMs = nowCpu
 
-        // Process CPU utilization normalized across all device cores (0..100%)
         val rawPct = (cpuDelta.toDouble() / (wallDelta.toDouble() * cores.toDouble())) * 100.0
         val activeJobs = activeCount.get()
         val cpuPct = if (activeJobs > 0) {
@@ -267,16 +286,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         cpuPercentText.text = "$cpuPct%"
-        cpuDetailText.text = "$cores Core • Worker Aktif: $activeJobs"
+        cpuDetailText.text = "$cores Core • Profil: ${cpuProfileLabel(selectedThreadMode)} • Worker: $activeJobs"
         cpuGraphView.pushSample(cpuPct.toFloat())
 
-        // App Native + Dalvik Heap RAM (captures libaom + libavif + Bitmap buffers)
         val nativeBytes = Debug.getNativeHeapAllocatedSize()
         val rt = Runtime.getRuntime()
         val dalvikBytes = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)
         val appRamBytes = nativeBytes + dalvikBytes
 
-        // System-wide RAM from ActivityManager
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am?.getMemoryInfo(memInfo)
@@ -392,6 +409,9 @@ class MainActivity : AppCompatActivity() {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     onTargetFormatChanged()
                     updateAllEstimates()
+                    if (uiInitialized) {
+                        appendLog("[Setting] Format Output -> ${fmtLabels[pos]}")
+                    }
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
@@ -405,10 +425,15 @@ class MainActivity : AppCompatActivity() {
         qualitySeek = SeekBar(this).apply {
             max = 99
             progress = 71 // 1..100 -> 72
-            setOnSeekBarChangeListener(simpleSeekListener { p ->
-                qualityValueText.text = (p + 1).toString()
-                updateAllEstimates()
-            })
+            setOnSeekBarChangeListener(simpleSeekListener(
+                onChanged = { p ->
+                    qualityValueText.text = (p + 1).toString()
+                    updateAllEstimates()
+                },
+                onStop = { p ->
+                    if (uiInitialized) appendLog("[Setting] Kualitas Gambar -> ${p + 1}")
+                }
+            ))
         }
         encodeCard.addView(qualitySeek, matchWrap(bottom = 10))
 
@@ -417,15 +442,18 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        val sHeader = makeRowBetween("Kecepatan Encode AV1 (0 Lambat/Kecil — 10 Cepat)", "6")
+        val sHeader = makeRowBetween("Effort / Speed AV1 (0 Lambat/Kecil — 10 Cepat)", "6")
         speedValueText = sHeader.second
         avifOptionsContainer.addView(sHeader.first)
         speedSeek = SeekBar(this).apply {
             max = 10
             progress = 6
-            setOnSeekBarChangeListener(simpleSeekListener { p ->
-                speedValueText.text = p.toString()
-            })
+            setOnSeekBarChangeListener(simpleSeekListener(
+                onChanged = { p -> speedValueText.text = p.toString() },
+                onStop = { p ->
+                    if (uiInitialized) appendLog("[Setting] Effort / Speed AV1 -> $p")
+                }
+            ))
         }
         avifOptionsContainer.addView(speedSeek, matchWrap(bottom = 10))
 
@@ -437,6 +465,7 @@ class MainActivity : AppCompatActivity() {
                 selectedSubsampling = code
                 refreshToggleGroup(subButtons, code)
                 updateAllEstimates()
+                appendLog("[Setting] Chroma Subsampling -> ${subsamplingLabel(code)}")
             }
             subButtons[code] = btn
             subRow.addView(btn, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
@@ -450,11 +479,29 @@ class MainActivity : AppCompatActivity() {
             val btn = makeToggleChip(label, code == selectedTune) {
                 selectedTune = code
                 refreshToggleGroup(tuneButtons, code)
+                appendLog("[Setting] Perceptual Tune -> ${tuneLabel(code)}")
             }
             tuneButtons[code] = btn
             tuneRow.addView(btn, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
         }
-        avifOptionsContainer.addView(tuneRow, matchWrap(bottom = 8))
+        avifOptionsContainer.addView(tuneRow, matchWrap(bottom = 10))
+
+        // Color Space Management (Fixes HEIC Display P3 / HDR -> AVIF washed-out colors)
+        avifOptionsContainer.addView(makeSubLabel("Profil Warna (Color Management HEIC/P3)"))
+        val colorRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            0 to "Auto sRGB (Anti Pudar)",
+            1 to "Pertahankan Display P3"
+        ).forEach { (code, label) ->
+            val btn = makeToggleChip(label, code == selectedColorMode) {
+                selectedColorMode = code
+                refreshToggleGroup(colorModeButtons, code)
+                appendLog("[Setting] Profil Warna -> ${colorModeLabel(code)}")
+            }
+            colorModeButtons[code] = btn
+            colorRow.addView(btn, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
+        }
+        avifOptionsContainer.addView(colorRow, matchWrap(bottom = 8))
 
         encodeCard.addView(avifOptionsContainer)
 
@@ -462,9 +509,14 @@ class MainActivity : AppCompatActivity() {
         losslessCheck = makeDarkCheckBox("Mode Lossless (Kualitas Sempurna / Tanpa Kompresi Rugi)", false) {
             qualitySeek.isEnabled = !it
             updateAllEstimates()
+            if (uiInitialized) appendLog("[Setting] Mode Lossless -> ${if (it) "AKTIF" else "NONAKTIF"}")
         }
-        stripMetadataCheck = makeDarkCheckBox("Hapus Metadata EXIF & ICC (Ukuran Lebih Kecil)", true) {}
-        preserveAlphaCheck = makeDarkCheckBox("Pertahankan Transparansi Alpha Channel", true) {}
+        stripMetadataCheck = makeDarkCheckBox("Hapus Metadata EXIF (Ukuran Lebih Kecil)", true) {
+            if (uiInitialized) appendLog("[Setting] Hapus Metadata EXIF -> ${if (it) "AKTIF" else "NONAKTIF"}")
+        }
+        preserveAlphaCheck = makeDarkCheckBox("Pertahankan Transparansi Alpha Channel", true) {
+            if (uiInitialized) appendLog("[Setting] Pertahankan Alpha -> ${if (it) "AKTIF" else "NONAKTIF"}")
+        }
         encodeCard.addView(losslessCheck)
         encodeCard.addView(stripMetadataCheck)
         encodeCard.addView(preserveAlphaCheck)
@@ -496,6 +548,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 refreshToggleGroup(presetButtons, px)
                 updateAllEstimates()
+                appendLog("[Setting] Preset Resolusi -> $label")
             }
             presetButtons[px] = btn
             val lp = GridLayout.LayoutParams(
@@ -525,8 +578,19 @@ class MainActivity : AppCompatActivity() {
                 updateAllEstimates()
             }
         }
+        val dimFocusListener = View.OnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus && uiInitialized) {
+                val cw = customWidthInput.text.toString().trim()
+                val ch = customHeightInput.text.toString().trim()
+                if (cw.isNotEmpty() || ch.isNotEmpty()) {
+                    appendLog("[Setting] Dimensi Kustom -> W=${cw.ifEmpty { "Auto" }} x H=${ch.ifEmpty { "Auto" }}")
+                }
+            }
+        }
         customWidthInput.addTextChangedListener(dimWatcher)
         customHeightInput.addTextChangedListener(dimWatcher)
+        customWidthInput.onFocusChangeListener = dimFocusListener
+        customHeightInput.onFocusChangeListener = dimFocusListener
         dimRow.addView(customWidthInput, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         dimRow.addView(customHeightInput, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(6) })
         geoCard.addView(dimRow, matchWrap(bottom = 10))
@@ -552,6 +616,7 @@ class MainActivity : AppCompatActivity() {
                 selectedAspectRatio = key
                 refreshToggleGroup(ratioButtons, key)
                 updateAllEstimates()
+                appendLog("[Setting] Crop Rasio -> $label (Center)")
             }
             ratioButtons[key] = btn
             val lp = GridLayout.LayoutParams(
@@ -573,6 +638,7 @@ class MainActivity : AppCompatActivity() {
             val btn = makeToggleChip(label, lvl == selectedSharpness) {
                 selectedSharpness = lvl
                 refreshToggleGroup(sharpButtons, lvl)
+                appendLog("[Setting] Penajaman C++ (Unsharp Mask) -> $label")
             }
             sharpButtons[lvl] = btn
             sharpRow.addView(btn, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
@@ -590,6 +656,11 @@ class MainActivity : AppCompatActivity() {
             val btn = makeToggleChip(label, mode == selectedThreadMode) {
                 selectedThreadMode = mode
                 refreshToggleGroup(threadButtons, mode)
+                val conc = getBatchConcurrency()
+                val thrSingle = getSelectedThreadBudget(1)
+                val thrBatch = getSelectedThreadBudget(conc)
+                appendLog("[Setting] Profil CPU -> $label (Single=$thrSingle thr, Batch=$conc job x $thrBatch thr)")
+                updateSystemTelemetry()
             }
             threadButtons[mode] = btn
             thrRow.addView(btn, LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) })
@@ -610,13 +681,15 @@ class MainActivity : AppCompatActivity() {
             setTextColor(textSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         })
+        val filterLabels = listOf("Semua Format", "JPG/JPEG", "PNG", "WebP", "AVIF", "HEIC/HEIF", "SVG", "BMP/GIF")
         sourceFilterSpinner = Spinner(this).apply {
             background = roundRect(bgInput, 8, borderCol)
-            adapter = darkSpinnerAdapter(listOf("Semua Format", "JPG/JPEG", "PNG", "WebP", "AVIF", "HEIC/HEIF", "SVG", "BMP/GIF"))
+            adapter = darkSpinnerAdapter(filterLabels)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     refreshQueueUi()
+                    if (uiInitialized) appendLog("[Filter] Tampilkan sumber -> ${filterLabels[pos]}")
                 }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
             }
@@ -632,10 +705,11 @@ class MainActivity : AppCompatActivity() {
         })
         primaryBtns.addView(makeActionButton("Bersihkan", bgInput, accentRed, borderCol) {
             if (activeCount.get() == 0) {
+                val count = items.size
                 items.clear()
                 refreshQueueUi()
                 updateTotalProgress()
-                appendLog("Antrean dibersihkan.")
+                appendLog("[Queue] Antrean dibersihkan ($count file dihapus).")
             } else {
                 toast("Tunggu proses konversi selesai.")
             }
@@ -704,7 +778,7 @@ class MainActivity : AppCompatActivity() {
         monitorCard.addView(cpuTopRow)
 
         cpuDetailText = TextView(this).apply {
-            text = "${Runtime.getRuntime().availableProcessors()} Core • Worker Aktif: 0"
+            text = "${Runtime.getRuntime().availableProcessors()} Core • Profil: Seimbang • Worker: 0"
             setTextColor(textSecondary)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(2), 0, dp(6))
@@ -742,7 +816,7 @@ class MainActivity : AppCompatActivity() {
         monitorCard.addView(ramProgressBar)
         root.addView(monitorCard)
 
-        // 8. Diagnostic Console Card (full scrollable nested ScrollView + auto-scroll)
+        // 8. Diagnostic Console Card (full scrollable nested ScrollView + Copy + Clear + Auto-Scroll)
         val logCard = makeCard()
         val logHeaderRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -757,15 +831,21 @@ class MainActivity : AppCompatActivity() {
             letterSpacing = 0.08f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        logHeaderRow.addView(makeSmallButton("Salin Log") {
+            val text = synchronized(logLock) { logLines.joinToString("\n") }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("Hyperbit Log", text))
+            toast("Log disalin ke clipboard.")
+        })
         logHeaderRow.addView(makeSmallButton("Hapus Log") {
-            logLines.clear()
+            synchronized(logLock) { logLines.clear() }
             logTextView.text = ""
         })
         logCard.addView(logHeaderRow)
 
         logTextView = TextView(this).apply {
             setTextColor(Color.parseColor("#86EFAC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.MONOSPACE
             setPadding(dp(10), dp(10), dp(10), dp(10))
             setTextIsSelectable(true)
@@ -781,7 +861,7 @@ class MainActivity : AppCompatActivity() {
             isFillViewport = true
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(190)
+                dp(220)
             )
             addView(logTextView)
             setOnTouchListener { v, event ->
@@ -867,7 +947,6 @@ class MainActivity : AppCompatActivity() {
             val r = 18f
             canvas.drawRoundRect(0f, 0f, w, h, r, r, bgPaint)
 
-            // Horizontal 25%, 50%, 75% grid lines
             for (step in 1..3) {
                 val gy = h * (step / 4f)
                 canvas.drawLine(0f, gy, w, gy, gridPaint)
@@ -931,7 +1010,7 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 refreshQueueUi()
                 updateTotalProgress()
-                appendLog("Menambahkan $added file gambar ke antrean.")
+                appendLog("[Import] Menambahkan $added gambar ke antrean (Total antrean: ${items.size}).")
             }
         }
     }
@@ -960,8 +1039,9 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 if (found.isEmpty()) {
                     toast("Tidak ada gambar ditemukan di folder tersebut.")
+                    appendLog("[Import] Scan folder: 0 gambar ditemukan.")
                 } else {
-                    appendLog("Scan folder menemukan ${found.size} gambar.")
+                    appendLog("[Import] Scan folder '${rootDoc?.name ?: "Folder"}' menemukan ${found.size} gambar.")
                     addUrisToQueue(found)
                 }
             }
@@ -1017,8 +1097,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // CONVERSION ENGINE (AVIF JNI, WEBP, HEIC/HEIF, JPG, PNG)
+    // CONVERSION ENGINE (COLOR-MANAGED HEIC/P3 -> AVIF JNI, WEBP, HEIC, JPG, PNG)
     // =========================================================================
+
+    private fun getBatchConcurrency(): Int {
+        val totalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
+        return when (selectedThreadMode) {
+            "eco" -> 1
+            "turbo" -> (totalCores / 2).coerceIn(2, 4)
+            else -> 2
+        }
+    }
 
     private fun startAllItems() {
         val targets = items.filter { it.status == "idle" || it.status == "error" }
@@ -1027,14 +1116,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val totalCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(2)
-        val concurrency = when (selectedThreadMode) {
-            "eco" -> 1
-            "turbo" -> (totalCores / 2).coerceIn(2, 4)
-            else -> 2
-        }
+        val concurrency = getBatchConcurrency()
+        val thrPerJob = getSelectedThreadBudget(concurrency)
         val semaphore = Semaphore(concurrency)
-        appendLog("Memulai batch ${targets.size} file (Concurrency=$concurrency, Threads/Encode=${getSelectedThreadBudget(concurrency)})")
+        appendLog(
+            "[Batch] Memulai ${targets.size} file | CPU=${cpuProfileLabel(selectedThreadMode)} " +
+            "(Concurrency=$concurrency, Threads/Encode=$thrPerJob)"
+        )
 
         targets.forEach { item ->
             scope.launch(Dispatchers.IO) {
@@ -1047,6 +1135,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun processSingleItem(item: QueueItem) {
         if (item.status == "converting") return
+        val thr = getSelectedThreadBudget(1)
+        appendLog("[Single] Memulai ${item.displayName} | CPU=${cpuProfileLabel(selectedThreadMode)} (Threads=$thr)")
         scope.launch(Dispatchers.IO) {
             processQueueItem(item, 1)
         }
@@ -1071,106 +1161,138 @@ class MainActivity : AppCompatActivity() {
             val preserveAlpha = withContext(Dispatchers.Main) { preserveAlphaCheck.isChecked }
             val customW = withContext(Dispatchers.Main) { customWidthInput.text.toString().toIntOrNull() ?: 0 }
             val customH = withContext(Dispatchers.Main) { customHeightInput.text.toString().toIntOrNull() ?: 0 }
+            val cpuProfileSnap = selectedThreadMode
+            val subSnap = selectedSubsampling
+            val tuneSnap = selectedTune
+            val colorModeSnap = selectedColorMode
+            val resizePresetSnap = selectedResizePreset
+            val cropRatioSnap = selectedAspectRatio
+            val sharpSnap = selectedSharpness
+            val threads = getSelectedThreadBudget(activeConcurrency)
 
             // Safe decode ceiling to prevent OutOfMemoryError on 48MP-200MP camera images
-            val maxSafeDecodeSide = maxOf(4096, selectedResizePreset, customW, customH)
+            val maxSafeDecodeSide = maxOf(4096, resizePresetSnap, customW, customH)
+            val allowDisplayP3Output = (fmtIdx == 0 && colorModeSnap == 1)
 
-            // 1. Decode input to Software ARGB_8888 Bitmap
-            var srcBmp = decodeUriToBitmap(item.sourceUri, item.origExt.lowercase(Locale.US), maxSafeDecodeSide)
-                ?: throw IllegalStateException("Gagal decode gambar sumber (${item.origExt})")
+            // 1. Color-Managed Decode (converts Display P3 / Adobe RGB / BT.2020 HDR cleanly -> sRGB or Display P3)
+            val decoded = decodeUriColorManaged(
+                uri = item.sourceUri,
+                ext = item.origExt.lowercase(Locale.US),
+                maxSide = maxSafeDecodeSide,
+                allowDisplayP3Target = allowDisplayP3Output
+            ) ?: throw IllegalStateException("Gagal decode gambar sumber (${item.origExt})")
+
+            var workBmp = decoded.bitmap
+            val targetCs = decoded.targetColorSpace
+            val targetColorLabel = if (decoded.isDisplayP3Target) "Display P3 (CICP SMPTE432)" else "sRGB (BT.709)"
 
             if (item.width == 0 || item.height == 0) {
-                item.width = srcBmp.width
-                item.height = srcBmp.height
+                item.width = workBmp.width
+                item.height = workBmp.height
             }
 
+            appendLog(
+                "[Decode] ${item.displayName} (${item.origExt}, ${workBmp.width}x${workBmp.height}) | " +
+                "ColorSpace Asli: ${decoded.sourceColorSpaceName} -> Kerja: $targetColorLabel"
+            )
+
             // 2. Center Aspect Ratio Crop (1:1 with Hyperbit EXE)
-            val cropRect = calculateCropRect(srcBmp.width, srcBmp.height, selectedAspectRatio)
-            var workBmp = if (cropRect != null) {
+            val cropRect = calculateCropRect(workBmp.width, workBmp.height, cropRatioSnap)
+            if (cropRect != null) {
                 val cropped = Bitmap.createBitmap(
-                    srcBmp,
+                    workBmp,
                     cropRect.left,
                     cropRect.top,
                     cropRect.width(),
                     cropRect.height()
                 )
-                if (cropped != srcBmp) srcBmp.recycle()
-                cropped
-            } else {
-                srcBmp
+                if (cropped != workBmp) workBmp.recycle()
+                workBmp = cropped
             }
 
-            // 3. Resize (Preset or Custom W/H)
-            val (targetW, targetH) = computeTargetDimensions(workBmp.width, workBmp.height, selectedResizePreset, customW, customH)
+            // 3. Color-Managed Resize (preserves exact ColorSpace without dropping P3/sRGB)
+            val (targetW, targetH) = computeTargetDimensions(workBmp.width, workBmp.height, resizePresetSnap, customW, customH)
             var dw = targetW
             var dh = targetH
             if (fmtIdx == 2 || fmtIdx == 3) {
-                // HEIC / HEIF MediaCodec requires even dimensions
                 dw = max(2, dw and 1.inv())
                 dh = max(2, dh and 1.inv())
             }
             if (dw != workBmp.width || dh != workBmp.height) {
-                val scaled = Bitmap.createScaledBitmap(workBmp, dw, dh, true)
-                if (scaled != workBmp) workBmp.recycle()
+                val scaled = Bitmap.createBitmap(dw, dh, Bitmap.Config.ARGB_8888, true, targetCs)
+                val canvas = Canvas(scaled)
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                canvas.drawBitmap(workBmp, null, Rect(0, 0, dw, dh), paint)
+                workBmp.recycle()
                 workBmp = scaled
             }
 
-            // Ensure mutable ARGB_8888
-            if (workBmp.config != Bitmap.Config.ARGB_8888 || !workBmp.isMutable) {
-                val conv = workBmp.copy(Bitmap.Config.ARGB_8888, true)
-                workBmp.recycle()
-                workBmp = conv
-            }
+            // Guarantee mutable ARGB_8888 in exact targetCs via color-managed Canvas draw
+            workBmp = ensureColorSpaceArgb8888(workBmp, targetCs)
 
             // Flatten Alpha onto white if user unchecked preserveAlpha or target is JPG
             if (!preserveAlpha || fmtIdx == 4) {
-                val opaque = Bitmap.createBitmap(workBmp.width, workBmp.height, Bitmap.Config.ARGB_8888)
+                val opaque = Bitmap.createBitmap(workBmp.width, workBmp.height, Bitmap.Config.ARGB_8888, false, targetCs)
                 val canvas = Canvas(opaque)
                 canvas.drawColor(Color.WHITE)
-                canvas.drawBitmap(workBmp, 0f, 0f, null)
+                canvas.drawBitmap(workBmp, 0f, 0f, Paint(Paint.DITHER_FLAG))
                 workBmp.recycle()
                 workBmp = opaque
             }
 
             // 4. Native C++ Unsharp Mask
-            if (selectedSharpness > 0 && NativeAvifBridge.isAvailable) {
-                NativeAvifBridge.sharpenBitmapNative(workBmp, selectedSharpness)
+            if (sharpSnap > 0 && NativeAvifBridge.isAvailable) {
+                NativeAvifBridge.sharpenBitmapNative(workBmp, sharpSnap)
             }
 
-            // 5. Prepare temp output file
+            // 5. Prepare temp output file & log full encode recipe
             val (outExt, mime) = formatExtAndMime(fmtIdx)
             val baseName = item.displayName.substringBeforeLast('.')
             val outDisplayName = "$baseName.$outExt"
             val outDir = File(cacheDir, "hyperbit_out").apply { mkdirs() }
             val outFile = File(outDir, "${item.id}.$outExt")
 
+            val resizeLabel = when {
+                customW > 0 || customH > 0 -> "Custom(${workBmp.width}x${workBmp.height})"
+                resizePresetSnap > 0 -> "${resizePresetSnap}px(${workBmp.width}x${workBmp.height})"
+                else -> "Asli(${workBmp.width}x${workBmp.height})"
+            }
+            val avifExtras = if (fmtIdx == 0) {
+                " | Effort/Speed=$speed | Sub=${subsamplingLabel(subSnap)} | Tune=${tuneLabel(tuneSnap)} | Color=$targetColorLabel"
+            } else {
+                " | Color=$targetColorLabel"
+            }
+            appendLog(
+                "[Encode] ${item.displayName} -> ${outExt.uppercase(Locale.US)} | Q=${if (lossless) "Lossless" else quality}" +
+                avifExtras +
+                " | CPU=${cpuProfileLabel(cpuProfileSnap)} ($threads thr) | Dim=$resizeLabel | Crop=$cropRatioSnap | Sharp=${sharpenLabel(sharpSnap)}"
+            )
+
             // 6. Encode according to selected format
-            val threads = getSelectedThreadBudget(activeConcurrency)
             when (fmtIdx) {
                 0 -> {
-                    // AVIF via libavif 1.4.1 + libaom 3.13.2 JNI
                     if (!NativeAvifBridge.isAvailable) {
                         throw IllegalStateException("Engine AVIF native tidak tersedia: ${NativeAvifBridge.loadError}")
                     }
-                    val iccBytes: ByteArray? = if (!stripMeta) extractIccProfileIfAny(workBmp) else null
+                    val colorSpaceMode = if (decoded.isDisplayP3Target) 1 else 0
                     val res = NativeAvifBridge.encodeBitmapToAvif(
                         workBmp,
                         outFile.absolutePath,
                         quality,
                         speed,
                         lossless,
-                        selectedSubsampling,
-                        selectedTune,
+                        subSnap,
+                        tuneSnap,
                         threads,
                         preserveAlpha,
-                        iccBytes
+                        colorSpaceMode,
+                        null
                     )
                     if (res != "OK") {
                         throw IllegalStateException(res)
                     }
                 }
                 1 -> {
-                    // WebP
                     FileOutputStream(outFile).use { fos ->
                         val fmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             if (lossless) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP_LOSSY
@@ -1182,7 +1304,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 2, 3 -> {
-                    // HEIC / HEIF via AndroidX HeifWriter (hardware HEVC encoder)
                     try {
                         val writer = HeifWriter.Builder(
                             outFile.absolutePath,
@@ -1205,7 +1326,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 4 -> {
-                    // JPEG
                     FileOutputStream(outFile).use { fos ->
                         workBmp.compress(Bitmap.CompressFormat.JPEG, quality, fos)
                     }
@@ -1214,7 +1334,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 else -> {
-                    // PNG
                     FileOutputStream(outFile).use { fos ->
                         workBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
                     }
@@ -1236,15 +1355,18 @@ class MainActivity : AppCompatActivity() {
             item.resultWidth = finalW
             item.resultHeight = finalH
             item.elapsedSec = elapsed
+            item.outputIsP3 = decoded.isDisplayP3Target
+            item.outputColorLabel = if (decoded.isDisplayP3Target) "Display P3" else "sRGB"
 
+            val pct = if (item.origSize > 0) ((1.0 - item.resultSize.toDouble() / item.origSize) * 100.0).roundToInt() else 0
             withContext(Dispatchers.Main) {
                 item.status = "done"
                 refreshQueueUi()
                 updateTotalProgress()
                 appendLog(
-                    "Selesai: $outDisplayName (${formatBytes(item.origSize)} → ${formatBytes(item.resultSize)}, ${
-                        String.format(Locale.US, "%.2fs", elapsed)
-                    })"
+                    "[Selesai] $outDisplayName | ${formatBytes(item.origSize)} -> ${formatBytes(item.resultSize)} " +
+                    "(${if (pct >= 0) "-$pct%" else "+${-pct}%"}) | ${finalW}x${finalH} | " +
+                    "${String.format(Locale.US, "%.2fs", elapsed)} | ${item.outputColorLabel}"
                 )
             }
         } catch (t: Throwable) {
@@ -1253,16 +1375,45 @@ class MainActivity : AppCompatActivity() {
                 item.errorMsg = t.message ?: "Kesalahan tidak diketahui"
                 refreshQueueUi()
                 updateTotalProgress()
-                appendLog("ERROR [${item.displayName}]: ${item.errorMsg}")
+                appendLog("[ERROR] ${item.displayName}: ${item.errorMsg}")
             }
         } finally {
             activeCount.decrementAndGet()
         }
     }
 
-    private fun decodeUriToBitmap(uri: Uri, ext: String, maxPreviewSide: Int = 0): Bitmap? {
+    private fun isDisplayP3ColorSpace(cs: ColorSpace?): Boolean {
+        if (cs == null) return false
+        val p3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+        if (cs == p3) return true
+        val name = cs.name.lowercase(Locale.US)
+        return name.contains("display p3") || name.contains("dci-p3") || name.contains("p3")
+    }
+
+    private fun ensureColorSpaceArgb8888(bmp: Bitmap, targetCs: ColorSpace): Bitmap {
+        val curCs = bmp.colorSpace
+        val sameSpace = (curCs == targetCs)
+        if (bmp.config == Bitmap.Config.ARGB_8888 && bmp.isMutable && sameSpace) {
+            return bmp
+        }
+        val converted = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888, true, targetCs)
+        val canvas = Canvas(converted)
+        canvas.drawBitmap(bmp, 0f, 0f, Paint(Paint.DITHER_FLAG))
+        bmp.recycle()
+        return converted
+    }
+
+    private fun decodeUriColorManaged(
+        uri: Uri,
+        ext: String,
+        maxSide: Int = 0,
+        allowDisplayP3Target: Boolean = false
+    ): DecodedSource? {
+        val srgb = ColorSpace.get(ColorSpace.Named.SRGB)
+        val displayP3 = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+
         if (ext == "svg") {
-            return contentResolver.openInputStream(uri)?.use {
+            val bmp = contentResolver.openInputStream(uri)?.use {
                 val svg = SVG.getFromInputStream(it)
                 val rawW = svg.documentWidth.takeIf { d -> d > 0 } ?: svg.documentViewBox?.width() ?: 1024f
                 val rawH = svg.documentHeight.takeIf { d -> d > 0 } ?: svg.documentViewBox?.height() ?: 1024f
@@ -1271,18 +1422,19 @@ class MainActivity : AppCompatActivity() {
                 }
                 var w = rawW.roundToInt().coerceIn(64, 4096)
                 var h = rawH.roundToInt().coerceIn(64, 4096)
-                if (maxPreviewSide > 0 && max(w, h) > maxPreviewSide) {
-                    val s = maxPreviewSide.toFloat() / max(w, h)
+                if (maxSide > 0 && max(w, h) > maxSide) {
+                    val s = maxSide.toFloat() / max(w, h)
                     w = (w * s).roundToInt().coerceAtLeast(1)
                     h = (h * s).roundToInt().coerceAtLeast(1)
                 }
                 svg.setDocumentWidth(w.toFloat())
                 svg.setDocumentHeight(h.toFloat())
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bmp)
+                val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888, true, srgb)
+                val canvas = Canvas(out)
                 svg.renderToCanvas(canvas)
-                bmp
-            }
+                out
+            } ?: return null
+            return DecodedSource(bmp, "SVG (sRGB)", srgb, false)
         }
 
         if (ext == "avif" && NativeAvifBridge.isAvailable) {
@@ -1291,21 +1443,22 @@ class MainActivity : AppCompatActivity() {
                 contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(tmp).use { output -> input.copyTo(output) }
                 }
-                val bmp = NativeAvifBridge.decodeAvifToBitmap(tmp.absolutePath)
-                if (bmp != null) {
-                    return if (maxPreviewSide > 0 && max(bmp.width, bmp.height) > maxPreviewSide) {
-                        val s = maxPreviewSide.toFloat() / max(bmp.width, bmp.height)
-                        val scaled = Bitmap.createScaledBitmap(
-                            bmp,
-                            (bmp.width * s).roundToInt().coerceAtLeast(1),
-                            (bmp.height * s).roundToInt().coerceAtLeast(1),
-                            true
-                        )
+                val rawBmp = NativeAvifBridge.decodeAvifToBitmap(tmp.absolutePath)
+                if (rawBmp != null) {
+                    val srcCsName = rawBmp.colorSpace?.name ?: "sRGB"
+                    val useP3 = allowDisplayP3Target && isDisplayP3ColorSpace(rawBmp.colorSpace)
+                    val targetCs = if (useP3) displayP3 else srgb
+                    var bmp = ensureColorSpaceArgb8888(rawBmp, targetCs)
+                    if (maxSide > 0 && max(bmp.width, bmp.height) > maxSide) {
+                        val s = maxSide.toFloat() / max(bmp.width, bmp.height)
+                        val nw = (bmp.width * s).roundToInt().coerceAtLeast(1)
+                        val nh = (bmp.height * s).roundToInt().coerceAtLeast(1)
+                        val scaled = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888, true, targetCs)
+                        Canvas(scaled).drawBitmap(bmp, null, Rect(0, 0, nw, nh), Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG))
                         bmp.recycle()
-                        scaled
-                    } else {
-                        bmp
+                        bmp = scaled
                     }
+                    return DecodedSource(bmp, srcCsName, targetCs, useP3)
                 }
             } finally {
                 tmp.delete()
@@ -1314,14 +1467,26 @@ class MainActivity : AppCompatActivity() {
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                var detectedSrcName = "sRGB"
+                var chosenTargetCs: ColorSpace = srgb
+                var isP3Target = false
+
                 val src = ImageDecoder.createSource(contentResolver, uri)
-                return ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                val decodedBmp = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                    val srcCs = info.colorSpace
+                    detectedSrcName = srcCs?.name ?: "Untagged/sRGB"
+                    isP3Target = allowDisplayP3Target && isDisplayP3ColorSpace(srcCs)
+                    chosenTargetCs = if (isP3Target) displayP3 else srgb
+
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.isMutableRequired = true
-                    if (maxPreviewSide > 0) {
-                        val maxSide = max(info.size.width, info.size.height)
-                        if (maxSide > maxPreviewSide) {
-                            val scale = maxPreviewSide.toFloat() / maxSide
+                    // Explicitly ask Android ImageDecoder/Skia to color-manage Display P3 / AdobeRGB / BT.2020 HDR
+                    decoder.setTargetColorSpace(chosenTargetCs)
+
+                    if (maxSide > 0) {
+                        val maxDim = max(info.size.width, info.size.height)
+                        if (maxDim > maxSide) {
+                            val scale = maxSide.toFloat() / maxDim
                             decoder.setTargetSize(
                                 (info.size.width * scale).roundToInt().coerceAtLeast(1),
                                 (info.size.height * scale).roundToInt().coerceAtLeast(1)
@@ -1329,22 +1494,31 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+
+                // Double protection: enforce color-managed ARGB_8888 conversion in case an OEM HEIC decoder ignored setTargetColorSpace
+                val safeBmp = ensureColorSpaceArgb8888(decodedBmp, chosenTargetCs)
+                return DecodedSource(safeBmp, detectedSrcName, chosenTargetCs, isP3Target)
             }
         } catch (_: Throwable) {
         }
 
+        // Fallback BitmapFactory path (also color-managed)
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
         var sample = 1
-        if (maxPreviewSide > 0 && max(opts.outWidth, opts.outHeight) > maxPreviewSide) {
-            while (max(opts.outWidth, opts.outHeight) / sample > maxPreviewSide) sample *= 2
+        if (maxSide > 0 && max(opts.outWidth, opts.outHeight) > maxSide) {
+            while (max(opts.outWidth, opts.outHeight) / sample > maxSide) sample *= 2
         }
         val decOpts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredColorSpace = srgb
             inMutable = true
         }
-        return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decOpts) }
+        val raw = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decOpts) } ?: return null
+        val srcName = decOpts.outColorSpace?.name ?: raw.colorSpace?.name ?: "sRGB"
+        val safeBmp = ensureColorSpaceArgb8888(raw, srgb)
+        return DecodedSource(safeBmp, srcName, srgb, false)
     }
 
     private fun calculateCropRect(w: Int, h: Int, ratioStr: String): Rect? {
@@ -1387,10 +1561,6 @@ class MainActivity : AppCompatActivity() {
             return (w * scale).roundToInt().coerceAtLeast(1) to (h * scale).roundToInt().coerceAtLeast(1)
         }
         return w to h
-    }
-
-    private fun extractIccProfileIfAny(@Suppress("UNUSED_PARAMETER") bmp: Bitmap): ByteArray? {
-        return null
     }
 
     private fun copyBasicExifToJpeg(srcUri: Uri, destJpg: File) {
@@ -1469,7 +1639,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        appendLog("Membuat arsip ${if (is7z) "7Z (LZMA2)" else "ZIP"} untuk ${doneItems.size} file...")
+        appendLog("[Arsip] Membuat ${if (is7z) "7Z (LZMA2)" else "ZIP"} untuk ${doneItems.size} file...")
         scope.launch(Dispatchers.IO) {
             try {
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -1519,13 +1689,13 @@ class MainActivity : AppCompatActivity() {
                 persistOutputFile(tmpArchive, archiveName, mime)
 
                 withContext(Dispatchers.Main) {
-                    appendLog("Arsip tersimpan: $archiveName (${formatBytes(tmpArchive.length())})")
+                    appendLog("[Arsip] Tersimpan: $archiveName (${formatBytes(tmpArchive.length())})")
                     toast("Arsip disimpan ke Downloads/Hyperbit-AVIF/$archiveName")
                     shareFile(tmpArchive, mime)
                 }
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {
-                    appendLog("Gagal membuat arsip: ${t.message}")
+                    appendLog("[ERROR Arsip] ${t.message}")
                     toast("Gagal membuat arsip: ${t.message}")
                 }
             }
@@ -1568,8 +1738,15 @@ class MainActivity : AppCompatActivity() {
         if (!outFile.exists()) return
 
         toast("Memuat perbandingan visual...")
+        appendLog("[Compare] Membuka perbandingan: ${item.displayName} vs ${item.outputDisplayName} (${item.outputColorLabel})")
         scope.launch(Dispatchers.IO) {
-            val before = decodeUriToBitmap(item.sourceUri, item.origExt.lowercase(Locale.US), 2400)
+            val beforeDecoded = decodeUriColorManaged(
+                uri = item.sourceUri,
+                ext = item.origExt.lowercase(Locale.US),
+                maxSide = 2400,
+                allowDisplayP3Target = item.outputIsP3
+            )
+            val before = beforeDecoded?.bitmap
             val outExt = outFile.extension.lowercase(Locale.US)
             val after = if (outExt == "avif" && NativeAvifBridge.isAvailable) {
                 NativeAvifBridge.decodeAvifToBitmap(outFile.absolutePath)
@@ -1596,7 +1773,7 @@ class MainActivity : AppCompatActivity() {
                 } else 0
 
                 container.addView(TextView(this@MainActivity).apply {
-                    text = "Kiri: Asli (${formatBytes(item.origSize)}) | Kanan: Hasil (${formatBytes(item.resultSize)}, ${if (savedPct >= 0) "-$savedPct%" else "+${-savedPct}%"})"
+                    text = "Kiri: Asli (${formatBytes(item.origSize)}) | Kanan: Hasil (${formatBytes(item.resultSize)}, ${if (savedPct >= 0) "-$savedPct%" else "+${-savedPct}%"}, ${item.outputColorLabel})"
                     setTextColor(textPrimary)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     typeface = Typeface.DEFAULT_BOLD
@@ -1617,7 +1794,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 container.addView(compareView)
 
-                // Quick Zoom Bar (1x, 2x, 4x, 6x, 8x)
                 val zoomButtons = mutableMapOf<Int, Button>()
                 val zoomRow = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -1758,9 +1934,9 @@ class MainActivity : AppCompatActivity() {
                     val splitX = width * splitRatio
                     val hitRadius = 32f * resources.displayMetrics.density
                     dragMode = if (zoomScale <= 1.01f || abs(event.x - splitX) <= hitRadius) {
-                        1 // drag split line
+                        1
                     } else {
-                        2 // pan zoomed image
+                        2
                     }
                     if (dragMode == 1) {
                         splitRatio = (event.x / width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
@@ -1811,7 +1987,7 @@ class MainActivity : AppCompatActivity() {
             val splitX = width * splitRatio
             bmpPaint.isFilterBitmap = zoomScale < 3.0f
 
-            // Right side: After (Converted), zoomed & panned
+            // Right side: After (Converted)
             canvas.save()
             canvas.clipRect(splitX, 0f, width.toFloat(), height.toFloat())
             canvas.translate(width / 2f + panX, height / 2f + panY)
@@ -1820,7 +1996,7 @@ class MainActivity : AppCompatActivity() {
             canvas.drawBitmap(afterBmp, null, dstRect, bmpPaint)
             canvas.restore()
 
-            // Left side: Before (Original), zoomed & panned identically
+            // Left side: Before (Original)
             canvas.save()
             canvas.clipRect(0f, 0f, splitX, height.toFloat())
             canvas.translate(width / 2f + panX, height / 2f + panY)
@@ -1834,7 +2010,7 @@ class MainActivity : AppCompatActivity() {
             canvas.drawCircle(splitX, height / 2f, 22f, handlePaint)
             canvas.drawCircle(splitX, height / 2f, 22f, handleStroke)
 
-            // Labels (ASLI / Zoom / HASIL)
+            // Labels
             canvas.drawRoundRect(14f, 14f, 140f, 60f, 12f, 12f, badgeBg)
             canvas.drawText("ASLI", 42f, 47f, badgeText)
 
@@ -1849,7 +2025,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // UI REFRESH, ESTIMATOR & HELPERS
+    // UI REFRESH, ESTIMATOR, LABELS & THREAD-SAFE LOGGING
     // =========================================================================
 
     private fun onTargetFormatChanged() {
@@ -1979,7 +2155,7 @@ class MainActivity : AppCompatActivity() {
             val detailStr = when (item.status) {
                 "done" -> {
                     val pct = if (item.origSize > 0) ((1.0 - item.resultSize.toDouble() / item.origSize) * 100.0).roundToInt() else 0
-                    "${item.origExt} ${formatBytes(item.origSize)} → ${item.outputDisplayName.substringAfterLast('.').uppercase(Locale.US)} ${formatBytes(item.resultSize)} (${if (pct >= 0) "-$pct%" else "+${-pct}%"}) • ${item.resultWidth}x${item.resultHeight} • ${String.format(Locale.US, "%.2fs", item.elapsedSec)}"
+                    "${item.origExt} ${formatBytes(item.origSize)} → ${item.outputDisplayName.substringAfterLast('.').uppercase(Locale.US)} ${formatBytes(item.resultSize)} (${if (pct >= 0) "-$pct%" else "+${-pct}%"}) • ${item.resultWidth}x${item.resultHeight} • ${item.outputColorLabel} • ${String.format(Locale.US, "%.2fs", item.elapsedSec)}"
                 }
                 "error" -> "Gagal: ${item.errorMsg}"
                 else -> "${dims}${item.origExt} ${formatBytes(item.origSize)} • Estimasi: ~${formatBytes(estimateOutputSize(item))}"
@@ -2007,6 +2183,7 @@ class MainActivity : AppCompatActivity() {
                     items.remove(item)
                     refreshQueueUi()
                     updateTotalProgress()
+                    appendLog("[Queue] Menghapus item: ${item.displayName}")
                 }
             })
             row.addView(actions)
@@ -2039,6 +2216,37 @@ class MainActivity : AppCompatActivity() {
         return (totalBudget / concurrency.coerceAtLeast(1)).coerceIn(1, 8)
     }
 
+    private fun cpuProfileLabel(mode: String): String = when (mode) {
+        "eco" -> "Hemat Baterai"
+        "turbo" -> "Turbo Max"
+        else -> "Seimbang"
+    }
+
+    private fun subsamplingLabel(code: Int): String = when (code) {
+        444 -> "4:4:4"
+        422 -> "4:2:2"
+        else -> "4:2:0"
+    }
+
+    private fun tuneLabel(code: Int): String = when (code) {
+        1 -> "IQ"
+        2 -> "SSIM"
+        3 -> "PSNR"
+        else -> "Auto"
+    }
+
+    private fun colorModeLabel(code: Int): String = when (code) {
+        1 -> "Pertahankan Display P3 (CICP SMPTE432)"
+        else -> "Auto sRGB (Color-Managed)"
+    }
+
+    private fun sharpenLabel(level: Int): String = when (level) {
+        1 -> "Ringan"
+        2 -> "Sedang"
+        3 -> "Kuat"
+        else -> "Off"
+    }
+
     private fun formatExtAndMime(fmtIdx: Int): Pair<String, String> = when (fmtIdx) {
         0 -> "avif" to "image/avif"
         1 -> "webp" to "image/webp"
@@ -2050,16 +2258,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun appendLog(msg: String) {
         val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-        logLines.add("[$ts] $msg")
-        if (logLines.size > 1000) {
-            logLines.subList(0, logLines.size - 1000).clear()
+        val snapshot = synchronized(logLock) {
+            logLines.add("[$ts] $msg")
+            if (logLines.size > 1500) {
+                logLines.subList(0, logLines.size - 1500).clear()
+            }
+            logLines.joinToString("\n")
         }
-        if (::logTextView.isInitialized) {
-            logTextView.text = logLines.joinToString("\n")
-        }
-        if (::logScrollView.isInitialized) {
-            logScrollView.post {
-                logScrollView.fullScroll(View.FOCUS_DOWN)
+        mainHandler.post {
+            if (::logTextView.isInitialized) {
+                logTextView.text = snapshot
+            }
+            if (::logScrollView.isInitialized) {
+                logScrollView.post {
+                    val targetY = (logTextView.bottom - logScrollView.height).coerceAtLeast(0)
+                    logScrollView.scrollTo(0, targetY)
+                    logScrollView.fullScroll(View.FOCUS_DOWN)
+                }
             }
         }
     }
@@ -2245,13 +2460,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun simpleSeekListener(onChanged: (Int) -> Unit): SeekBar.OnSeekBarChangeListener {
+    private fun simpleSeekListener(
+        onChanged: (Int) -> Unit,
+        onStop: ((Int) -> Unit)? = null
+    ): SeekBar.OnSeekBarChangeListener {
         return object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 onChanged(progress)
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                if (seekBar != null) onStop?.invoke(seekBar.progress)
+            }
         }
     }
 }
