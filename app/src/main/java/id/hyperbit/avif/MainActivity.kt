@@ -1251,16 +1251,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (ext == "avif") {
-            val tmp = File(cacheDir, "tmp_decode_${System.nanoTime()}.avif")
-            try {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tmp).use { output -> input.copyTo(output) }
-                }
-                val bmp = NativeAvifBridge.decodeAvifToBitmap(tmp.absolutePath)
-                if (bmp != null) {
-                    return if (maxPreviewSide > 0 && max(bmp.width, bmp.height) > maxPreviewSide) {
-                        val s = maxPreviewSide.toFloat() / max(bmp.width, bmp.height)
         if (ext == "avif" && NativeAvifBridge.isAvailable) {
             val tmp = File(cacheDir, "tmp_decode_${System.nanoTime()}.avif")
             try {
