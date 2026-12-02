@@ -1,5 +1,6 @@
 package id.hyperbit.avif
 
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
@@ -71,16 +72,20 @@ class MainActivity : AppCompatActivity() {
     private val textSecondary = Color.parseColor("#A1A1AA")
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var telemetryJob: Job? = null
     private val items = mutableListOf<QueueItem>()
     private val activeCount = AtomicInteger(0)
     private var outputTreeUri: Uri? = null
     private var selectedAspectRatio: String = "original"
-    private var selectedAnchor: String = "center"
     private var selectedSharpness: Int = 0 // 0=Off, 1=Ringan, 2=Sedang, 3=Kuat
     private var selectedSubsampling: Int = 420
     private var selectedTune: Int = 0 // 0=Auto, 1=IQ, 2=SSIM, 3=PSNR
     private var selectedThreadMode: String = "balanced" // eco | balanced | turbo
-    private var selectedResizePreset: Int = 0 // 0=Asli, 720, 1080, 1440, 2160
+    private var selectedResizePreset: Int = 0 // 0=Asli, 720, 850, 1080, 1440, 2160
+
+    // Telemetry state
+    private var lastProcCpuMs: Long = -1L
+    private var lastWallMs: Long = -1L
 
     // UI References
     private lateinit var targetFormatSpinner: Spinner
@@ -101,9 +106,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var totalProgressText: TextView
     private lateinit var logTextView: TextView
     private lateinit var avifOptionsContainer: LinearLayout
+    private lateinit var cpuPercentText: TextView
+    private lateinit var cpuDetailText: TextView
+    private lateinit var cpuGraphView: CpuGraphView
+    private lateinit var ramAppText: TextView
+    private lateinit var ramSystemText: TextView
+    private lateinit var ramProgressBar: ProgressBar
 
     private val ratioButtons = mutableMapOf<String, Button>()
-    private val anchorButtons = mutableMapOf<String, Button>()
     private val sharpButtons = mutableMapOf<Int, Button>()
     private val subButtons = mutableMapOf<Int, Button>()
     private val tuneButtons = mutableMapOf<Int, Button>()
@@ -170,14 +180,19 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(buildUi())
 
-        val engineVer = try {
-            NativeAvifBridge.getAvifVersion()
-        } catch (t: Throwable) {
-            "Native JNI error: ${t.message}"
+        val engineVer = if (NativeAvifBridge.isAvailable) {
+            try {
+                NativeAvifBridge.getAvifVersion()
+            } catch (t: Throwable) {
+                "Native JNI error: ${t.message}"
+            }
+        } else {
+            "Native JNI tidak termuat (${NativeAvifBridge.loadError ?: "ABI tidak cocok"})"
         }
         appendLog("Hyperbit AVIF Studio Android siap — $engineVer")
         appendLog("CPU Cores terdeteksi: ${Runtime.getRuntime().availableProcessors()} threads")
 
+        startTelemetryLoop()
         handleIncomingShareIntent(intent)
     }
 
@@ -188,6 +203,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        telemetryJob?.cancel()
         scope.cancel()
     }
 
@@ -209,6 +225,68 @@ class MainActivity : AppCompatActivity() {
         if (incoming.isNotEmpty()) {
             addUrisToQueue(incoming)
         }
+    }
+
+    // =========================================================================
+    // LIVE CPU GRAPH & RAM USAGE TELEMETRY
+    // =========================================================================
+
+    private fun startTelemetryLoop() {
+        telemetryJob?.cancel()
+        lastProcCpuMs = Process.getElapsedCpuTime()
+        lastWallMs = SystemClock.elapsedRealtime()
+
+        telemetryJob = scope.launch {
+            while (isActive) {
+                delay(750L)
+                updateSystemTelemetry()
+            }
+        }
+    }
+
+    private fun updateSystemTelemetry() {
+        if (!::cpuGraphView.isInitialized) return
+
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val nowWall = SystemClock.elapsedRealtime()
+        val nowCpu = Process.getElapsedCpuTime()
+
+        val wallDelta = (nowWall - lastWallMs).coerceAtLeast(1L)
+        val cpuDelta = (nowCpu - lastProcCpuMs).coerceAtLeast(0L)
+        lastWallMs = nowWall
+        lastProcCpuMs = nowCpu
+
+        // Process CPU utilization normalized across all device cores (0..100%)
+        val rawPct = (cpuDelta.toDouble() / (wallDelta.toDouble() * cores.toDouble())) * 100.0
+        val activeJobs = activeCount.get()
+        val cpuPct = if (activeJobs > 0) {
+            rawPct.coerceIn(12.0, 100.0).roundToInt()
+        } else {
+            rawPct.coerceIn(1.0, 100.0).roundToInt()
+        }
+
+        cpuPercentText.text = "$cpuPct%"
+        cpuDetailText.text = "$cores Core • Worker Aktif: $activeJobs"
+        cpuGraphView.pushSample(cpuPct.toFloat())
+
+        // App Native + Dalvik Heap RAM (captures libaom + libavif + Bitmap buffers)
+        val nativeBytes = Debug.getNativeHeapAllocatedSize()
+        val rt = Runtime.getRuntime()
+        val dalvikBytes = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)
+        val appRamBytes = nativeBytes + dalvikBytes
+
+        // System-wide RAM from ActivityManager
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+
+        val totalSys = memInfo.totalMem.coerceAtLeast(1L)
+        val usedSys = (totalSys - memInfo.availMem).coerceAtLeast(0L)
+        val sysPct = ((usedSys.toDouble() / totalSys.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
+
+        ramAppText.text = "RAM Aplikasi (Native C++ & Bitmap): ${formatBytes(appRamBytes)}"
+        ramSystemText.text = "RAM Sistem: ${formatBytes(usedSys)} / ${formatBytes(totalSys)} ($sysPct%)"
+        ramProgressBar.progress = sysPct
     }
 
     // =========================================================================
@@ -263,7 +341,69 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(header)
 
-        // 2. Import & Output Action Bar
+        // 2. Live CPU Graph & RAM Usage Monitor Card
+        val monitorCard = makeCard()
+        val cpuTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        cpuTopRow.addView(TextView(this).apply {
+            text = "GRAFIK CPU & PENGGUNAAN RAM"
+            setTextColor(accentGreen)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.08f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        cpuPercentText = TextView(this).apply {
+            text = "0%"
+            setTextColor(accentGreen)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        cpuTopRow.addView(cpuPercentText)
+        monitorCard.addView(cpuTopRow)
+
+        cpuDetailText = TextView(this).apply {
+            text = "${Runtime.getRuntime().availableProcessors()} Core • Worker Aktif: 0"
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        monitorCard.addView(cpuDetailText)
+
+        cpuGraphView = CpuGraphView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(74)
+            ).apply { bottomMargin = dp(10) }
+        }
+        monitorCard.addView(cpuGraphView)
+
+        ramAppText = TextView(this).apply {
+            text = "RAM Aplikasi (Native C++ & Bitmap): Memuat..."
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        monitorCard.addView(ramAppText)
+
+        ramSystemText = TextView(this).apply {
+            text = "RAM Sistem: Memuat..."
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        monitorCard.addView(ramSystemText)
+
+        ramProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+        }
+        monitorCard.addView(ramProgressBar)
+        root.addView(monitorCard)
+
+        // 3. Import & Output Action Bar
         val importCard = makeCard()
         importCard.addView(makeSectionTitle("INPUT & FOLDER OUTPUT"))
 
@@ -302,7 +442,7 @@ class MainActivity : AppCompatActivity() {
         importCard.addView(outRow)
         root.addView(importCard)
 
-        // 3. Format, Quality & AV1 Tuning Card
+        // 4. Format, Quality & AV1 Tuning Card
         val encodeCard = makeCard()
         encodeCard.addView(makeSectionTitle("FORMAT OUTPUT & ENGINE KOMPRESI"))
 
@@ -400,13 +540,24 @@ class MainActivity : AppCompatActivity() {
         encodeCard.addView(preserveAlphaCheck)
         root.addView(encodeCard)
 
-        // 4. Resize, Aspect Ratio Crop, 9-Anchor & Unsharp Mask Card
+        // 5. Resize, Aspect Ratio Crop & Unsharp Mask Card
         val geoCard = makeCard()
         geoCard.addView(makeSectionTitle("DIMENSI, CROP RASIO & PENAJAMAN"))
 
         geoCard.addView(makeSubLabel("Preset Resolusi (Sisi Terpanjang)"))
-        val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(0 to "Asli", 720 to "720p", 1080 to "1080p", 1440 to "1440p", 2160 to "4K").forEach { (px, label) ->
+        val presets = listOf(
+            0 to "Asli",
+            720 to "720p",
+            850 to "850px",
+            1080 to "1080p",
+            1440 to "1440p",
+            2160 to "4K"
+        )
+        val presetGrid = GridLayout(this).apply {
+            columnCount = 3
+            rowCount = 2
+        }
+        presets.forEachIndexed { i, (px, label) ->
             val btn = makeToggleChip(label, px == selectedResizePreset) {
                 selectedResizePreset = px
                 if (px > 0) {
@@ -417,9 +568,17 @@ class MainActivity : AppCompatActivity() {
                 updateAllEstimates()
             }
             presetButtons[px] = btn
-            presetRow.addView(btn, LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) })
+            val lp = GridLayout.LayoutParams(
+                GridLayout.spec(i / 3),
+                GridLayout.spec(i % 3, 1f)
+            ).apply {
+                width = 0
+                height = dp(34)
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+            presetGrid.addView(btn, lp)
         }
-        geoCard.addView(presetRow, matchWrap(bottom = 10))
+        geoCard.addView(presetGrid, matchWrap(bottom = 10))
 
         // Custom Width & Height
         val dimRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -442,7 +601,7 @@ class MainActivity : AppCompatActivity() {
         dimRow.addView(customHeightInput, LinearLayout.LayoutParams(0, dp(42), 1f).apply { leftMargin = dp(6) })
         geoCard.addView(dimRow, matchWrap(bottom = 10))
 
-        // Aspect Ratio Crop
+        // Aspect Ratio Crop (Center Crop 1:1 with EXE)
         geoCard.addView(makeSubLabel("Crop Rasio Aspek"))
         val ratios = listOf(
             "original" to "Asli",
@@ -477,35 +636,6 @@ class MainActivity : AppCompatActivity() {
         }
         geoCard.addView(ratioGrid, matchWrap(bottom = 10))
 
-        // 9-Point Crop Anchor
-        geoCard.addView(makeSubLabel("Titik Fokus Crop (9-Anchor)"))
-        val anchors = listOf(
-            "tl" to "↖", "tc" to "↑", "tr" to "↗",
-            "ml" to "←", "center" to "●", "mr" to "→",
-            "bl" to "↙", "bc" to "↓", "br" to "↘"
-        )
-        val anchorGrid = GridLayout(this).apply {
-            columnCount = 3
-            rowCount = 3
-        }
-        anchors.forEachIndexed { i, (key, sym) ->
-            val btn = makeToggleChip(sym, key == selectedAnchor) {
-                selectedAnchor = key
-                refreshToggleGroup(anchorButtons, key)
-            }
-            anchorButtons[key] = btn
-            val lp = GridLayout.LayoutParams(
-                GridLayout.spec(i / 3),
-                GridLayout.spec(i % 3, 1f)
-            ).apply {
-                width = 0
-                height = dp(34)
-                setMargins(dp(2), dp(2), dp(2), dp(2))
-            }
-            anchorGrid.addView(btn, lp)
-        }
-        geoCard.addView(anchorGrid, matchWrap(bottom = 10))
-
         // Unsharp Mask
         geoCard.addView(makeSubLabel("Penajaman C++ (Unsharp Mask)"))
         val sharpRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -537,7 +667,7 @@ class MainActivity : AppCompatActivity() {
         geoCard.addView(thrRow)
         root.addView(geoCard)
 
-        // 5. Batch Control, Filter & Archive Card
+        // 6. Batch Control, Filter & Archive Card
         val batchCard = makeCard()
         batchCard.addView(makeSectionTitle("KONTROL ANTREAN & EKSPOR ARSIP"))
 
@@ -610,7 +740,7 @@ class MainActivity : AppCompatActivity() {
         batchCard.addView(totalProgressBar, matchWrap(top = 4))
         root.addView(batchCard)
 
-        // 6. Queue List Card
+        // 7. Queue List Card
         val queueCard = makeCard()
         queueHeaderText = makeSectionTitle("ANTREAN FILE (0)")
         queueCard.addView(queueHeaderText)
@@ -620,7 +750,7 @@ class MainActivity : AppCompatActivity() {
         queueCard.addView(queueContainer)
         root.addView(queueCard)
 
-        // 7. Diagnostic Console Card
+        // 8. Diagnostic Console Card
         val logCard = makeCard()
         logCard.addView(makeSectionTitle("KONSOL DIAGNOSTIK ENGINE"))
         logTextView = TextView(this).apply {
@@ -637,7 +767,106 @@ class MainActivity : AppCompatActivity() {
 
         onTargetFormatChanged()
         refreshQueueUi()
+        updateSystemTelemetry()
         return rootScroll
+    }
+
+    // =========================================================================
+    // LIVE CPU SPARKLINE / AREA CHART VIEW
+    // =========================================================================
+
+    private class CpuGraphView(context: Context) : View(context) {
+        private val maxSamples = 60
+        private val samples = FloatArray(maxSamples) { 2f }
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0B0B0F")
+            style = Paint.Style.FILL
+        }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#272730")
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+        private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#1A1A22")
+            strokeWidth = 1.5f
+        }
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#10B981")
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val linePath = Path()
+        private val fillPath = Path()
+
+        fun pushSample(pct: Float) {
+            for (i in 0 until maxSamples - 1) {
+                samples[i] = samples[i + 1]
+            }
+            samples[maxSamples - 1] = pct.coerceIn(0f, 100f)
+            invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (h > 0) {
+                fillPaint.shader = LinearGradient(
+                    0f, 0f, 0f, h.toFloat(),
+                    Color.argb(95, 16, 185, 129),
+                    Color.argb(5, 16, 185, 129),
+                    Shader.TileMode.CLAMP
+                )
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            val r = 18f
+            canvas.drawRoundRect(0f, 0f, w, h, r, r, bgPaint)
+
+            // Horizontal 25%, 50%, 75% grid lines
+            for (step in 1..3) {
+                val gy = h * (step / 4f)
+                canvas.drawLine(0f, gy, w, gy, gridPaint)
+            }
+
+            linePath.reset()
+            fillPath.reset()
+
+            val padX = 6f
+            val padY = 8f
+            val plotW = (w - padX * 2f).coerceAtLeast(1f)
+            val plotH = (h - padY * 2f).coerceAtLeast(1f)
+            val stepX = plotW / (maxSamples - 1).toFloat()
+
+            for (i in 0 until maxSamples) {
+                val x = padX + i * stepX
+                val y = padY + plotH * (1f - (samples[i] / 100f))
+                if (i == 0) {
+                    linePath.moveTo(x, y)
+                    fillPath.moveTo(x, h - padY)
+                    fillPath.lineTo(x, y)
+                } else {
+                    linePath.lineTo(x, y)
+                    fillPath.lineTo(x, y)
+                }
+            }
+            fillPath.lineTo(padX + (maxSamples - 1) * stepX, h - padY)
+            fillPath.close()
+
+            canvas.drawPath(fillPath, fillPaint)
+            canvas.drawPath(linePath, linePaint)
+            canvas.drawRoundRect(1f, 1f, w - 1f, h - 1f, r, r, borderPaint)
+        }
     }
 
     // =========================================================================
@@ -809,8 +1038,11 @@ class MainActivity : AppCompatActivity() {
             val customW = withContext(Dispatchers.Main) { customWidthInput.text.toString().toIntOrNull() ?: 0 }
             val customH = withContext(Dispatchers.Main) { customHeightInput.text.toString().toIntOrNull() ?: 0 }
 
+            // Safe decode ceiling to prevent OutOfMemoryError on 48MP-200MP camera images
+            val maxSafeDecodeSide = maxOf(4096, selectedResizePreset, customW, customH)
+
             // 1. Decode input to Software ARGB_8888 Bitmap
-            var srcBmp = decodeUriToBitmap(item.sourceUri, item.origExt.lowercase(Locale.US))
+            var srcBmp = decodeUriToBitmap(item.sourceUri, item.origExt.lowercase(Locale.US), maxSafeDecodeSide)
                 ?: throw IllegalStateException("Gagal decode gambar sumber (${item.origExt})")
 
             if (item.width == 0 || item.height == 0) {
@@ -818,8 +1050,8 @@ class MainActivity : AppCompatActivity() {
                 item.height = srcBmp.height
             }
 
-            // 2. Aspect Ratio Crop with 9-Point Anchor
-            val cropRect = calculateCropRect(srcBmp.width, srcBmp.height, selectedAspectRatio, selectedAnchor)
+            // 2. Center Aspect Ratio Crop (1:1 with Hyperbit EXE)
+            val cropRect = calculateCropRect(srcBmp.width, srcBmp.height, selectedAspectRatio)
             var workBmp = if (cropRect != null) {
                 val cropped = Bitmap.createBitmap(
                     srcBmp,
@@ -867,7 +1099,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             // 4. Native C++ Unsharp Mask
-            if (selectedSharpness > 0) {
+            if (selectedSharpness > 0 && NativeAvifBridge.isAvailable) {
                 NativeAvifBridge.sharpenBitmapNative(workBmp, selectedSharpness)
             }
 
@@ -883,6 +1115,9 @@ class MainActivity : AppCompatActivity() {
             when (fmtIdx) {
                 0 -> {
                     // AVIF via libavif 1.4.1 + libaom 3.13.2 JNI
+                    if (!NativeAvifBridge.isAvailable) {
+                        throw IllegalStateException("Engine AVIF native tidak tersedia: ${NativeAvifBridge.loadError}")
+                    }
                     val iccBytes: ByteArray? = if (!stripMeta) extractIccProfileIfAny(workBmp) else null
                     val res = NativeAvifBridge.encodeBitmapToAvif(
                         workBmp,
@@ -944,7 +1179,7 @@ class MainActivity : AppCompatActivity() {
                         copyBasicExifToJpeg(item.sourceUri, outFile)
                     }
                 }
-                5 -> {
+                else -> {
                     // PNG
                     FileOutputStream(outFile).use { fos ->
                         workBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
@@ -1026,6 +1261,16 @@ class MainActivity : AppCompatActivity() {
                 if (bmp != null) {
                     return if (maxPreviewSide > 0 && max(bmp.width, bmp.height) > maxPreviewSide) {
                         val s = maxPreviewSide.toFloat() / max(bmp.width, bmp.height)
+        if (ext == "avif" && NativeAvifBridge.isAvailable) {
+            val tmp = File(cacheDir, "tmp_decode_${System.nanoTime()}.avif")
+            try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tmp).use { output -> input.copyTo(output) }
+                }
+                val bmp = NativeAvifBridge.decodeAvifToBitmap(tmp.absolutePath)
+                if (bmp != null) {
+                    return if (maxPreviewSide > 0 && max(bmp.width, bmp.height) > maxPreviewSide) {
+                        val s = maxPreviewSide.toFloat() / max(bmp.width, bmp.height)
                         val scaled = Bitmap.createScaledBitmap(
                             bmp,
                             (bmp.width * s).roundToInt().coerceAtLeast(1),
@@ -1061,7 +1306,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
 
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -1078,7 +1323,7 @@ class MainActivity : AppCompatActivity() {
         return contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decOpts) }
     }
 
-    private fun calculateCropRect(w: Int, h: Int, ratioStr: String, anchor: String): Rect? {
+    private fun calculateCropRect(w: Int, h: Int, ratioStr: String): Rect? {
         if (ratioStr == "original" || w <= 0 || h <= 0) return null
         val parts = ratioStr.split(":")
         if (parts.size != 2) return null
@@ -1098,18 +1343,8 @@ class MainActivity : AppCompatActivity() {
             cropH = (w / targetRatio).roundToInt().coerceIn(1, h)
         }
 
-        val dx = w - cropW
-        val dy = h - cropH
-        val left = when (anchor) {
-            "tl", "ml", "bl" -> 0
-            "tr", "mr", "br" -> dx
-            else -> dx / 2
-        }
-        val top = when (anchor) {
-            "tl", "tc", "tr" -> 0
-            "bl", "bc", "br" -> dy
-            else -> dy / 2
-        }
+        val left = (w - cropW) / 2
+        val top = (h - cropH) / 2
         return Rect(left, top, left + cropW, top + cropH)
     }
 
@@ -1312,7 +1547,7 @@ class MainActivity : AppCompatActivity() {
         scope.launch(Dispatchers.IO) {
             val before = decodeUriToBitmap(item.sourceUri, item.origExt.lowercase(Locale.US), 1400)
             val outExt = outFile.extension.lowercase(Locale.US)
-            val after = if (outExt == "avif") {
+            val after = if (outExt == "avif" && NativeAvifBridge.isAvailable) {
                 NativeAvifBridge.decodeAvifToBitmap(outFile.absolutePath)
             } else {
                 BitmapFactory.decodeFile(outFile.absolutePath)
