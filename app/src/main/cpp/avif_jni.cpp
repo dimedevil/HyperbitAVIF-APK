@@ -147,6 +147,7 @@ Java_id_hyperbit_avif_NativeAvifBridge_encodeBitmapToAvif(
     jint tuneMode,
     jint maxThreads,
     jboolean preserveAlpha,
+    jint colorSpaceMode,
     jbyteArray iccProfile
 ) {
     if (!bitmap || !outputPath) {
@@ -182,9 +183,17 @@ Java_id_hyperbit_avif_NativeAvifBridge_encodeBitmapToAvif(
         return env->NewStringUTF("ERROR: Alokasi avifImage gagal");
     }
 
+    // Accurate CICP (nclx) color tagging matching pixel color space
+    // colorSpaceMode == 1 -> Display P3 (SMPTE 432-1 D65 primaries + sRGB transfer)
+    // colorSpaceMode == 0 -> sRGB (BT.709 primaries + sRGB transfer)
     image->yuvRange = AVIF_RANGE_FULL;
-    image->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
-    image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+    if (colorSpaceMode == 1) {
+        image->colorPrimaries = AVIF_COLOR_PRIMARIES_SMPTE432;
+        image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+    } else {
+        image->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
+        image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+    }
     image->matrixCoefficients = lossless ? AVIF_MATRIX_COEFFICIENTS_IDENTITY : AVIF_MATRIX_COEFFICIENTS_BT709;
 
     if (iccProfile != nullptr) {
@@ -319,17 +328,56 @@ Java_id_hyperbit_avif_NativeAvifBridge_decodeAvifToBitmap(
         return nullptr;
     }
 
+    const bool isDisplayP3 = (decoder->image->colorPrimaries == AVIF_COLOR_PRIMARIES_SMPTE432);
+
     jclass bitmapCls = env->FindClass("android/graphics/Bitmap");
     jclass configCls = env->FindClass("android/graphics/Bitmap$Config");
     jfieldID argbField = env->GetStaticFieldID(configCls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
     jobject argbObj = env->GetStaticObjectField(configCls, argbField);
-    jmethodID createMid = env->GetStaticMethodID(
-        bitmapCls,
-        "createBitmap",
-        "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"
-    );
 
-    jobject outBitmap = env->CallStaticObjectMethod(bitmapCls, createMid, w, h, argbObj);
+    jobject outBitmap = nullptr;
+
+    // Create Bitmap tagged with the exact AVIF ColorSpace (Display P3 or sRGB)
+    jclass csCls = env->FindClass("android/graphics/ColorSpace");
+    jclass csNamedCls = env->FindClass("android/graphics/ColorSpace$Named");
+    if (csCls && csNamedCls) {
+        jfieldID namedField = env->GetStaticFieldID(
+            csNamedCls,
+            isDisplayP3 ? "DISPLAY_P3" : "SRGB",
+            "Landroid/graphics/ColorSpace$Named;"
+        );
+        jmethodID getCsMid = env->GetStaticMethodID(
+            csCls,
+            "get",
+            "(Landroid/graphics/ColorSpace$Named;)Landroid/graphics/ColorSpace;"
+        );
+        jmethodID createCsMid = env->GetStaticMethodID(
+            bitmapCls,
+            "createBitmap",
+            "(IILandroid/graphics/Bitmap$Config;ZLandroid/graphics/ColorSpace;)Landroid/graphics/Bitmap;"
+        );
+        if (namedField && getCsMid && createCsMid) {
+            jobject namedObj = env->GetStaticObjectField(csNamedCls, namedField);
+            jobject csObj = env->CallStaticObjectMethod(csCls, getCsMid, namedObj);
+            if (!env->ExceptionCheck() && csObj) {
+                outBitmap = env->CallStaticObjectMethod(bitmapCls, createCsMid, w, h, argbObj, JNI_TRUE, csObj);
+            }
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            outBitmap = nullptr;
+        }
+    }
+
+    if (!outBitmap) {
+        jmethodID createMid = env->GetStaticMethodID(
+            bitmapCls,
+            "createBitmap",
+            "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"
+        );
+        outBitmap = env->CallStaticObjectMethod(bitmapCls, createMid, w, h, argbObj);
+    }
+
     if (env->ExceptionCheck() || !outBitmap) {
         env->ExceptionClear();
         avifDecoderDestroy(decoder);
