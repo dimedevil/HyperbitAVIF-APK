@@ -3,8 +3,20 @@ package id.hyperbit.avif
 import android.graphics.Bitmap
 
 object NativeAvifBridge {
+    val isAvailable: Boolean
+    val loadError: String?
+
     init {
-        System.loadLibrary("hyperbit_avif_jni")
+        var loaded = false
+        var err: String? = null
+        try {
+            System.loadLibrary("hyperbit_avif_jni")
+            loaded = true
+        } catch (t: Throwable) {
+            err = t.message ?: t.javaClass.simpleName
+        }
+        isAvailable = loaded
+        loadError = err
     }
 
     @JvmStatic
